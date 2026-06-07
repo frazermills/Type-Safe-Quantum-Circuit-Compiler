@@ -1,77 +1,48 @@
-use std::{
-    fs::File,
-    io::{BufWriter, Write},
-};
+use compiler_core::apply;
+use compiler_core::backend::qasm::emit;
+use compiler_core::ir::lower;
+use compiler_core::ir::verify;
+use compiler_core::qio::{apply_u, meas_qbit, mk_qbit, q_return, QIO};
+use compiler_core::qubit::Qubit;
+use compiler_core::unitary::Unitary;
+use quantum_macro::quantum;
 
-pub enum Op {
-    H(usize),
-    CX(usize, usize), // (control, target)
-    Measure(usize, usize), // (qbit index, classical bit index)
-}
-
-pub struct Circuit {
-    pub num_qubits: usize,
-    pub num_cbits: usize,
-    pub ops: Vec<Op>,
-}
-
-impl Circuit {
-    pub fn new(num_qubits: usize, num_cbits: usize) -> Self {
-        Self {
-            num_qubits,
-            num_cbits,
-            ops: Vec::new(),
-        }
-    }
-
-    pub fn h(&mut self, target: usize) {
-        self.ops.push(Op::H(target));
-    }
-
-    pub fn cx(&mut self, control: usize, target: usize) {
-        self.ops.push(Op::CX(control, target));
-    }
-
-    pub fn measure(&mut self, qubit: usize, cbit: usize) {
-        self.ops.push(Op::Measure(qubit, cbit));
-    }
-
-    pub fn to_qasm(&self) -> String {
-        let mut qasm = String::from("OPENQASM 3.0;\ninclude \"stdgates.inc\";\n\n");
-        
-        qasm.push_str(&format!("qubit[{}] q;\n", self.num_qubits));
-        qasm.push_str(&format!("bit[{}] c;\n\n", self.num_cbits));
-
-        for op in &self.ops {
-            match op {
-                Op::H(q) => qasm.push_str(&format!("h q[{}];\n", q)),
-                Op::CX(ctrl, tgt) => qasm.push_str(&format!("cx q[{}], q[{}];\n", ctrl, tgt)),
-                Op::Measure(q, c) => qasm.push_str(&format!("c[{}] = measure q[{}];\n", c, q)),
-            }
-        }
-        qasm
-    }
+#[quantum]
+fn teleport_macro(psi: Qubit) -> QIO<Qubit> {
+    let epr0 = alloc!(false);
+    let epr1 = alloc!(false);
+    apply! { h(&epr0); cx(&epr0, &epr1); };
+    apply! { cx(&psi, &epr0); h(&psi); };
+    let m0 = measure!(psi);
+    let m1 = measure!(epr0);
+    let z_corr = if m0 {
+        Unitary::z(&epr1)
+    } else {
+        Unitary::identity()
+    };
+    let x_corr = if m1 {
+        Unitary::x(&epr1)
+    } else {
+        Unitary::identity()
+    };
+    apply_u(z_corr.then(x_corr)).then(q_return(epr1))
 }
 
 fn main() {
-    // allocate 2 qbits and 2 classical bits
-    let mut circuit = Circuit::new(2, 2);
+    // teleport |1> - if correct, c[2] should always be 1
+    let qio_program = mk_qbit(false).bind(move |psi| {
+        // apply an X gate to flip psi from |0> to |1>
+        apply_u(Unitary::x(&psi)).then(
+            // run the teleport protocol on the now-|1> state
+            teleport_macro(psi)
+                .bind(move |epr1| meas_qbit(epr1).bind(move |(_result, _measured)| q_return(()))),
+        )
+    });
 
-    // entanglement
-    circuit.h(0);
-    circuit.cx(0, 1);
+    let circuit = lower(qio_program);
 
-    circuit.measure(0, 0);
-    circuit.measure(1, 1);
-
-    let qasm_output = circuit.to_qasm();
-
-    let file = File::create("output.qasm")
-        .expect("error creating file");
-    let mut writer = BufWriter::new(&file);
-
-    write!(&mut writer, "{}", qasm_output)
-        .expect("error writing file");
-
-    println!("output in output.qasm");
+    match verify(&circuit) {
+        Ok(_) => println!("{}", emit(&circuit)),
+        Err(e) => e.iter().for_each(|err| eprintln!("{:?}", err)),
+    }
 }
